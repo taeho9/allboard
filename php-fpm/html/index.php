@@ -151,7 +151,7 @@ function fetchHtml(string $url, bool $isMobile = false, bool $isXml = false): ar
     $html = curl_exec($ch);
     $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $curlError = curl_error($ch);
-    curl_close($ch);
+    $ch = null; // PHP 8.5에서 curl_close() deprecated — 핸들 참조 해제로 자동 정리
 
     if ($normalizedHost !== '') {
         $lastHostRequestAt[$normalizedHost] = microtime(true);
