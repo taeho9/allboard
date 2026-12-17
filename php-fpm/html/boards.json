@@ -13,18 +13,18 @@
       "url": "https://www.clien.net/service/board/pds"
     }
   ],
-  "뽐뿌": [
+  "오늘의유머": [
     {
-      "name": "HOT 게시글",
-      "url": "https://www.ppomppu.co.kr/hot.php"
+      "name": "베스트오브베스트",
+      "url": "https://www.todayhumor.co.kr/board/list.php?table=bestofbest"
     },
     {
-      "name": "유머글",
-      "url": "https://www.ppomppu.co.kr/zboard/zboard.php?id=humor"
+      "name": "베스트",
+      "url": "https://www.todayhumor.co.kr/board/list.php?table=humorbest"
     },
     {
-      "name": "유튜브/숏폼",
-      "url": "https://www.ppomppu.co.kr/zboard/zboard.php?id=youtube_info"
+      "name": "유머자료",
+      "url": "https://www.todayhumor.co.kr/board/list.php?table=humordata"
     }
   ],
   "보배드림": [

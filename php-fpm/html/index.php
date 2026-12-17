@@ -624,6 +624,83 @@ function getPostsForPpomppu(string $boardUrl): array
 }
 
 /**
+ * 오늘의유머 게시판 파싱 함수
+ * @param DOMXPath $xpath
+ * @return array
+ */
+function parseTodayhumor(DOMXPath $xpath): array
+{
+    $posts = [];
+    $articles = $xpath->query("//table[contains(@class, 'table_list')]//tr[contains(@class, 'view') and not(contains(@class, 'notice'))]");
+    if ($articles->length === 0) {
+        $articles = $xpath->query("//tr[contains(@class, 'list_tr') and not(contains(@class, 'notice'))]");
+    }
+
+    foreach ($articles as $article) {
+        $subjectTd = $xpath->query(".//td[contains(@class, 'subject')]", $article)->item(0);
+        $linkNode = $subjectTd
+            ? $xpath->query(".//a[contains(@href, 'view.php')]", $subjectTd)->item(0)
+            : $xpath->query(".//a[contains(@href, 'view.php')]", $article)->item(0);
+
+        if (!$linkNode) {
+            continue;
+        }
+
+        $relativeUrl = trim($linkNode->getAttribute('href'));
+        if (empty($relativeUrl) || strpos($relativeUrl, 'javascript:') === 0) {
+            continue;
+        }
+
+        if (strpos($relativeUrl, 'http') === 0) {
+            $url = $relativeUrl;
+        } elseif (strpos($relativeUrl, '/') === 0) {
+            $url = 'https://www.todayhumor.co.kr' . $relativeUrl;
+        } else {
+            $url = 'https://www.todayhumor.co.kr/board/' . $relativeUrl;
+        }
+
+        $title = trim($linkNode->textContent);
+
+        // 댓글 수 파싱
+        $commentCount = '';
+        $commentNode = $xpath->query(".//span[contains(@class, 'list_memo_count') or contains(@class, 'memo_count') or contains(@class, 'comment')]", $article);
+        if ($commentNode->length > 0) {
+            $cText = trim($commentNode->item(0)->textContent);
+            if (preg_match('/(\d{1,5})/', $cText, $cm)) {
+                $commentCount = $cm[1];
+            }
+        }
+
+        // 제목 끝 [숫자]가 포함된 경우 분리 정제
+        if (preg_match('/\[(\d{1,5})\]\s*$/', $title, $m)) {
+            if ($commentCount === '') {
+                $commentCount = $m[1];
+            }
+            $title = trim(preg_replace('/\[\d{1,5}\]\s*$/', '', $title));
+        }
+
+        // 조회수 파싱
+        $viewsNode = $xpath->query(".//td[contains(@class, 'hits') or contains(@class, 'hit')]", $article);
+        $views = $viewsNode->length > 0 ? trim($viewsNode->item(0)->textContent) : 'N/A';
+
+        if (!empty($title) && !empty($url)) {
+            $posts[] = [
+                'category' => '',
+                'views' => $views,
+                'comment_count' => $commentCount,
+                'title' => $title,
+                'url' => $url,
+            ];
+            if (count($posts) >= 20) {
+                break;
+            }
+        }
+    }
+
+    return $posts;
+}
+
+/**
  * 보배드림 게시판 파싱 함수
  * @param DOMXPath $xpath
  * @return array
@@ -863,14 +940,24 @@ if (!$isFromCache) {
                     $allPostsBySite[$siteName][$boardName]['status'] =
                         "접근 제한({$siteBlockedReason}) 감지 — 추가 차단을 막기 위해 {$cooldownMin}분간 요청 일시 중단됨";
                 } elseif ($res['body'] !== null) {
+                    $htmlBody = $res['body'];
+                    if ($siteName === '오늘의유머' && !mb_check_encoding($htmlBody, 'UTF-8')) {
+                        $converted = @mb_convert_encoding($htmlBody, 'UTF-8', 'EUC-KR, CP949');
+                        if ($converted !== false) {
+                            $htmlBody = $converted;
+                        }
+                    }
+
                     $dom = new DOMDocument();
-                    @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $res['body']);
+                    @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $htmlBody);
                     $xpath = new DOMXPath($dom);
 
                     if ($siteName === '클리앙') {
                         $allPostsBySite[$siteName][$boardName]['posts'] = parseClien($xpath);
                     } elseif ($siteName === '보배드림') {
                         $allPostsBySite[$siteName][$boardName]['posts'] = parseBobaedream($xpath);
+                    } elseif ($siteName === '오늘의유머') {
+                        $allPostsBySite[$siteName][$boardName]['posts'] = parseTodayhumor($xpath);
                     }
                 } elseif (!empty($res['error'])) {
                     $allPostsBySite[$siteName][$boardName]['status'] = "수집 실패 ({$res['error']})";
@@ -925,6 +1012,8 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
             --color-clien-light: #e3f2fd;
             --color-ppom: #ea580c;
             --color-ppom-light: #ffedd5;
+            --color-ou: #10b981;
+            --color-ou-light: #d1fae5;
             --color-bobae: #0284c7;
             --color-bobae-light: #e0f2fe;
             --color-comment-hot: #ef4444;
@@ -953,6 +1042,7 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
 
             --color-clien-light: rgba(30, 136, 229, 0.15);
             --color-ppom-light: rgba(234, 88, 12, 0.15);
+            --color-ou-light: rgba(16, 185, 129, 0.15);
             --color-bobae-light: rgba(2, 132, 199, 0.15);
         }
 
@@ -1072,6 +1162,7 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
         /* 커뮤니티별 상단 바 테마 */
         .community-card.site-clien { border-top: 4px solid var(--color-clien); }
         .community-card.site-ppom { border-top: 4px solid var(--color-ppom); }
+        .community-card.site-ou { border-top: 4px solid var(--color-ou); }
         .community-card.site-bobae { border-top: 4px solid var(--color-bobae); }
 
         .community-card-header {
@@ -1098,6 +1189,7 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
         }
         .site-clien .site-dot { background-color: var(--color-clien); box-shadow: 0 0 6px rgba(30,136,229,0.5); }
         .site-ppom .site-dot { background-color: var(--color-ppom); box-shadow: 0 0 6px rgba(234,88,12,0.5); }
+        .site-ou .site-dot { background-color: var(--color-ou); box-shadow: 0 0 6px rgba(16,185,129,0.5); }
         .site-bobae .site-dot { background-color: var(--color-bobae); box-shadow: 0 0 6px rgba(2,132,199,0.5); }
 
         .site-title {
@@ -1156,6 +1248,7 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
         }
         .site-clien .tab-btn.active { color: var(--color-clien); }
         .site-ppom .tab-btn.active { color: var(--color-ppom); }
+        .site-ou .tab-btn.active { color: var(--color-ou); }
         .site-bobae .tab-btn.active { color: var(--color-bobae); }
 
         /* 게시물 리스트 테이블 */
@@ -1374,6 +1467,7 @@ $currentTime = date('Y-m-d H:i:s', $fetchedAt);
             $siteThemeMap = [
                 '클리앙' => ['class' => 'site-clien', 'url' => 'https://www.clien.net'],
                 '뽐뿌' => ['class' => 'site-ppom', 'url' => 'https://www.ppomppu.co.kr'],
+                '오늘의유머' => ['class' => 'site-ou', 'url' => 'https://www.todayhumor.co.kr'],
                 '보배드림' => ['class' => 'site-bobae', 'url' => 'https://www.bobaedream.co.kr']
             ];
             $siteIndex = 0;
