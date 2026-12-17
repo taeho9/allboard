@@ -1,15 +1,55 @@
-version: "3.8"
-
 services:
+  git-sync:
+    image: alpine/git
+    container_name: allboard-git-sync
+    restart: "no"
+    environment:
+      - GIT_REPO_URL=${GIT_REPO_URL:-https://github.com/taeho9/allboard.git}
+      - GIT_BRANCH=${GIT_BRANCH:-develop}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ -n "$$GITHUB_TOKEN" ]; then
+          AUTH_URL=$$(echo "$$GIT_REPO_URL" | sed "s#https://#https://x-access-token:$${GITHUB_TOKEN}@#")
+        else
+          AUTH_URL="$$GIT_REPO_URL"
+        fi
+        rm -rf /tmp/repo
+        git clone --depth 1 --branch "$$GIT_BRANCH" "$$AUTH_URL" /tmp/repo
+        mkdir -p /sync/html /sync/nginx
+        rm -rf /sync/html/* /sync/nginx/*
+        cp -r /tmp/repo/php-fpm/html/. /sync/html/
+        cp /tmp/repo/nginx/nginx.conf /sync/nginx/nginx.conf
+        rm -rf /tmp/repo
+        echo "AllBoard files synced from branch '$$GIT_BRANCH'."
+    volumes:
+      - allboard_html:/sync/html
+      - allboard_nginx:/sync/nginx
+
+  php-fpm:
+    image: php:8.5-fpm
+    container_name: allboard-php-fpm
+    restart: unless-stopped
+    volumes:
+      - allboard_html:/var/www/html
+    environment:
+      - TZ=Asia/Seoul
+    networks:
+      - reverse_proxy
+    depends_on:
+      git-sync:
+        condition: service_completed_successfully
+
   nginx:
     image: nginx:stable
     container_name: allboard-nginx
     restart: unless-stopped
+    command: ["nginx", "-c", "/etc/nginx-custom/nginx.conf", "-g", "daemon off;"]
     volumes:
-      # 타겟 서버에 git clone(또는 복사)한 경로를 마운트
-      # 운영 서버 경로가 다르면 Portainer 환경변수 ALLBOARD_DATA_DIR 로 덮어쓰기 가능 (예: /home/rocky/allboard)
-      - ${ALLBOARD_DATA_DIR:-/data/allboard}/php-fpm/html:/var/www/html:ro
-      - ${ALLBOARD_DATA_DIR:-/data/allboard}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - allboard_html:/var/www/html:ro
+      - allboard_nginx:/etc/nginx-custom:ro
     environment:
       - TZ=Asia/Seoul
     expose:
@@ -17,18 +57,14 @@ services:
     networks:
       - reverse_proxy
     depends_on:
-      - php-fpm
+      git-sync:
+        condition: service_completed_successfully
+      php-fpm:
+        condition: service_started
 
-  php-fpm:
-    image: php:8.5-fpm
-    container_name: allboard-php-fpm
-    restart: unless-stopped
-    volumes:
-      - ${ALLBOARD_DATA_DIR:-/data/allboard}/php-fpm/html:/var/www/html
-    environment:
-      - TZ=Asia/Seoul
-    networks:
-      - reverse_proxy
+volumes:
+  allboard_html:
+  allboard_nginx:
 
 networks:
   reverse_proxy:
