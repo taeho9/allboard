@@ -1,37 +1,140 @@
 <?php
 
+// 캐시 및 요청 속도 제어 설정 (과도한 연속 요청으로 인한 IP 차단 방지)
+define('CACHE_DIR', sys_get_temp_dir() . '/allboard_cache');
+define('CACHE_TTL_SECONDS', 300);        // 정상 수집 결과 캐시 유지 시간 (5분)
+define('REFRESH_COOLDOWN_SECONDS', 60);  // 수동 새로고침 최소 간격 (60초)
+define('BLOCK_COOLDOWN_SECONDS', 900);   // 403/429 차단 감지 시 사이트별 요청 중단 시간 (15분)
+define('REQUEST_DELAY_MS', 500);         // 동일 도메인 연속 요청 간 최소 대기 시간 (0.5초)
+
 /**
- * URL로부터 HTML/XML 콘텐츠를 안정적으로 가져오는 함수
- * @param string $url
- * @return string|null
+ * 캐시 디렉터리 준비
  */
-function fetchHtml(string $url): ?string
+function ensureCacheDir(): bool
 {
-    $ch = curl_init();
-    
+    if (!is_dir(CACHE_DIR)) {
+        @mkdir(CACHE_DIR, 0775, true);
+    }
+    return is_dir(CACHE_DIR) && is_writable(CACHE_DIR);
+}
+
+function readJsonCache(string $name): ?array
+{
+    $path = CACHE_DIR . '/' . $name . '.json';
+    if (!is_file($path)) {
+        return null;
+    }
+    $raw = @file_get_contents($path);
+    if ($raw === false) {
+        return null;
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
+function writeJsonCache(string $name, array $data): void
+{
+    if (!ensureCacheDir()) {
+        return;
+    }
+    $path = CACHE_DIR . '/' . $name . '.json';
+    $tmpPath = $path . '.' . getmypid() . '.tmp';
+    $encoded = json_encode($data, JSON_UNESCAPED_UNICODE);
+    if ($encoded !== false && @file_put_contents($tmpPath, $encoded, LOCK_EX) !== false) {
+        @rename($tmpPath, $path);
+    } else {
+        @unlink($tmpPath);
+    }
+}
+
+function getSiteBlockInfo(string $siteName): ?array
+{
+    $info = readJsonCache('block_' . md5($siteName));
+    if ($info === null) {
+        return null;
+    }
+    if (($info['until'] ?? 0) > time()) {
+        return $info;
+    }
+    @unlink(CACHE_DIR . '/block_' . md5($siteName) . '.json');
+    return null;
+}
+
+function setSiteBlockInfo(string $siteName, string $reason): void
+{
+    writeJsonCache('block_' . md5($siteName), [
+        'site' => $siteName,
+        'reason' => $reason,
+        'blocked_at' => time(),
+        'until' => time() + BLOCK_COOLDOWN_SECONDS,
+    ]);
+}
+
+/**
+ * URL로부터 HTML/XML 콘텐츠를 북마크 직접 접속과 일관된 헤더로 가져오는 함수
+ * - Sec-Fetch-Site: none 과 충돌하는 Referer 헤더를 전송하지 않음
+ * - 매 요청 강제 갱신 헤더(Pragma/Cache-Control: no-cache) 제거
+ * - 동일 도메인 연속 요청 시 일정 간격(REQUEST_DELAY_MS) 유지
+ *
+ * @param string $url
+ * @param bool $isMobile 모바일 웹 요청 여부
+ * @param bool $isXml RSS/XML 피드 요청 여부
+ * @return array{body: ?string, http_code: int, blocked: bool, error: ?string}
+ */
+function fetchHtml(string $url, bool $isMobile = false, bool $isXml = false): array
+{
+    static $lastHostRequestAt = [];
+
     $parsedUrl = parse_url($url);
     $host = $parsedUrl['host'] ?? '';
-    
-    $headers = [
-        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-        'Accept-Language: ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
-        'Cache-Control: no-cache',
-        'Pragma: no-cache',
-        'Upgrade-Insecure-Requests: 1',
-        'Sec-Ch-Ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
-        'Sec-Ch-Ua-Mobile: ?0',
-        'Sec-Ch-Ua-Platform: "Windows"',
-        'Sec-Fetch-Dest: document',
-        'Sec-Fetch-Mode: navigate',
-        'Sec-Fetch-Site: none',
-        'Sec-Fetch-User: ?1',
-    ];
+    $normalizedHost = preg_replace('/^(www|m)\./i', '', strtolower($host));
 
-    if (!empty($host)) {
-        $headers[] = 'Referer: https://' . $host . '/';
+    // 동일 도메인으로 연속 요청 시 최소 간격 대기
+    if ($normalizedHost !== '' && isset($lastHostRequestAt[$normalizedHost])) {
+        $elapsedUs = (int)((microtime(true) - $lastHostRequestAt[$normalizedHost]) * 1000000);
+        $targetUs = REQUEST_DELAY_MS * 1000;
+        if ($elapsedUs < $targetUs) {
+            usleep($targetUs - $elapsedUs);
+        }
     }
 
+    if ($isXml) {
+        $headers = [
+            'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
+            'Accept: application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+            'Accept-Language: ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+        ];
+    } elseif ($isMobile) {
+        $headers = [
+            'User-Agent: Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36',
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+            'Accept-Language: ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Upgrade-Insecure-Requests: 1',
+            'Sec-Ch-Ua: "Google Chrome";v="135", "Not-A.Brand";v="8", "Chromium";v="135"',
+            'Sec-Ch-Ua-Mobile: ?1',
+            'Sec-Ch-Ua-Platform: "Android"',
+            'Sec-Fetch-Dest: document',
+            'Sec-Fetch-Mode: navigate',
+            'Sec-Fetch-Site: none',
+            'Sec-Fetch-User: ?1',
+        ];
+    } else {
+        $headers = [
+            'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+            'Accept-Language: ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Upgrade-Insecure-Requests: 1',
+            'Sec-Ch-Ua: "Google Chrome";v="135", "Not-A.Brand";v="8", "Chromium";v="135"',
+            'Sec-Ch-Ua-Mobile: ?0',
+            'Sec-Ch-Ua-Platform: "Windows"',
+            'Sec-Fetch-Dest: document',
+            'Sec-Fetch-Mode: navigate',
+            'Sec-Fetch-Site: none',
+            'Sec-Fetch-User: ?1',
+        ];
+    }
+
+    $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
@@ -39,20 +142,30 @@ function fetchHtml(string $url): ?string
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     curl_setopt($ch, CURLOPT_ENCODING, ''); // gzip, deflate 등 자동 압축 해제
     curl_setopt($ch, CURLOPT_COOKIEFILE, ''); // 인메모리 쿠키 엔진 활성화
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
     curl_setopt($ch, CURLOPT_TIMEOUT, 8);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 4);
     curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 
     $html = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlError = curl_error($ch);
     curl_close($ch);
 
-    if ($httpCode >= 200 && $httpCode < 400 && $html !== false && !empty($html)) {
-        return $html;
+    if ($normalizedHost !== '') {
+        $lastHostRequestAt[$normalizedHost] = microtime(true);
     }
-    return null;
+
+    $blocked = ($httpCode === 403 || $httpCode === 429);
+    $ok = ($httpCode >= 200 && $httpCode < 400 && $html !== false && $html !== '');
+
+    return [
+        'body' => $ok ? $html : null,
+        'http_code' => $httpCode,
+        'blocked' => $blocked,
+        'error' => $ok ? null : ($httpCode > 0 ? "HTTP {$httpCode}" : ($curlError ?: '네트워크 오류')),
+    ];
 }
 
 /**
@@ -412,29 +525,36 @@ function parsePpomppuRss(string $rssXml): array
 }
 
 /**
- * 뽐뿌 전용 수집기 (PC -> Mobile -> RSS 3단계 폴백)
+ * 뽐뿌 전용 수집기 (PC -> Mobile -> RSS 폴백, 403/429 차단 감지 시 즉시 중단)
  * @param string $boardUrl
- * @return array
+ * @return array{posts: array, blocked: bool, status: ?string}
  */
 function getPostsForPpomppu(string $boardUrl): array
 {
-    // 1단계: PC 웹 크롤링
-    $html = fetchHtml($boardUrl);
-    if ($html !== null) {
+    $lastError = null;
+
+    // 1단계: PC 웹 수집
+    $res = fetchHtml($boardUrl, false, false);
+    if ($res['blocked']) {
+        return ['posts' => [], 'blocked' => true, 'status' => $res['error']];
+    }
+    if ($res['body'] !== null) {
         $dom = new DOMDocument();
-        $utf8Html = @mb_convert_encoding($html, 'UTF-8', 'EUC-KR, CP949, UTF-8');
+        $utf8Html = @mb_convert_encoding($res['body'], 'UTF-8', 'EUC-KR, CP949, UTF-8');
         if ($utf8Html === false) {
-            $utf8Html = $html;
+            $utf8Html = $res['body'];
         }
         @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $utf8Html);
         $xpath = new DOMXPath($dom);
         $posts = parsePpomppu($xpath, $boardUrl);
         if (!empty($posts)) {
-            return $posts;
+            return ['posts' => $posts, 'blocked' => false, 'status' => null];
         }
+    } else {
+        $lastError = $res['error'];
     }
 
-    // 2단계: 모바일 웹 크롤링
+    // 2단계: 모바일 웹 수집 (차단이 아닌 파싱 실패 시에만 시도, 모바일 헤더 사용)
     $mobileUrl = '';
     if (strpos($boardUrl, 'hot.php') !== false) {
         $mobileUrl = 'https://m.ppomppu.co.kr/new/hot_bbs.php';
@@ -449,23 +569,28 @@ function getPostsForPpomppu(string $boardUrl): array
     }
 
     if (!empty($mobileUrl)) {
-        $mobileHtml = fetchHtml($mobileUrl);
-        if ($mobileHtml !== null) {
+        $mobileRes = fetchHtml($mobileUrl, true, false);
+        if ($mobileRes['blocked']) {
+            return ['posts' => [], 'blocked' => true, 'status' => $mobileRes['error']];
+        }
+        if ($mobileRes['body'] !== null) {
             $dom = new DOMDocument();
-            $utf8Html = @mb_convert_encoding($mobileHtml, 'UTF-8', 'EUC-KR, CP949, UTF-8');
+            $utf8Html = @mb_convert_encoding($mobileRes['body'], 'UTF-8', 'EUC-KR, CP949, UTF-8');
             if ($utf8Html === false) {
-                $utf8Html = $mobileHtml;
+                $utf8Html = $mobileRes['body'];
             }
             @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $utf8Html);
             $xpath = new DOMXPath($dom);
             $posts = parsePpomppuMobile($xpath, $mobileUrl);
             if (!empty($posts)) {
-                return $posts;
+                return ['posts' => $posts, 'blocked' => false, 'status' => null];
             }
+        } elseif ($mobileRes['error'] !== null) {
+            $lastError = $mobileRes['error'];
         }
     }
 
-    // 3단계: RSS 피드 수집
+    // 3단계: 공식 RSS 피드 수집 (차단이 아닌 경우에만 시도)
     $rssId = '';
     if (strpos($boardUrl, 'hot.php') !== false) {
         $rssId = 'hot';
@@ -481,16 +606,21 @@ function getPostsForPpomppu(string $boardUrl): array
 
     if (!empty($rssId)) {
         $rssUrl = 'https://www.ppomppu.co.kr/rss.php?id=' . urlencode($rssId);
-        $rssXml = fetchHtml($rssUrl);
-        if ($rssXml !== null) {
-            $posts = parsePpomppuRss($rssXml);
+        $rssRes = fetchHtml($rssUrl, false, true);
+        if ($rssRes['blocked']) {
+            return ['posts' => [], 'blocked' => true, 'status' => $rssRes['error']];
+        }
+        if ($rssRes['body'] !== null) {
+            $posts = parsePpomppuRss($rssRes['body']);
             if (!empty($posts)) {
-                return $posts;
+                return ['posts' => $posts, 'blocked' => false, 'status' => null];
             }
+        } elseif ($rssRes['error'] !== null) {
+            $lastError = $rssRes['error'];
         }
     }
 
-    return [];
+    return ['posts' => [], 'blocked' => false, 'status' => $lastError];
 }
 
 /**
@@ -645,6 +775,7 @@ if (!file_exists($jsonFile)) {
     die("에러: {$jsonFile} 파일을 찾을 수 없습니다.");
 }
 
+$boardsMtime = (int)@filemtime($jsonFile);
 $jsonContent = file_get_contents($jsonFile);
 $communities = json_decode($jsonContent, true);
 
@@ -652,47 +783,119 @@ if (json_last_error() !== JSON_ERROR_NONE) {
     die("에러: JSON 파일 형식이 올바라지 않습니다.");
 }
 
-// 2. 각 커뮤니티 사이트별로 반복
-foreach ($communities as $siteName => $boards) {
-    $allPostsBySite[$siteName] = [];
-    
-    // 3. 각 게시판 URL에 접속하여 파싱
-    foreach ($boards as $boardInfo) {
-        $boardName = $boardInfo['name'];
-        $boardUrl = $boardInfo['url'];
-        
-        $allPostsBySite[$siteName][$boardName] = [
-            'url' => $boardUrl,
-            'posts' => [],
-        ];
+// 2. 서버 캐시 확인 (과도한 연속 요청 방지)
+$forceRefresh = isset($_GET['refresh']) && $_GET['refresh'] === '1';
+$cachedPayload = readJsonCache('boards_cache');
+$isFromCache = false;
+$fetchedAt = time();
 
-        if ($siteName === '뽐뿌') {
-            $allPostsBySite[$siteName][$boardName]['posts'] = getPostsForPpomppu($boardUrl);
-        } else {
-            $html = fetchHtml($boardUrl);
-            if ($html !== null) {
-                $dom = new DOMDocument();
-                @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $html);
-                $xpath = new DOMXPath($dom);
+if ($cachedPayload !== null && ($cachedPayload['boards_mtime'] ?? 0) === $boardsMtime && isset($cachedPayload['data'])) {
+    $cacheAge = time() - (int)($cachedPayload['fetched_at'] ?? 0);
+    $withinNormalTtl = (!$forceRefresh && $cacheAge < CACHE_TTL_SECONDS);
+    $withinRefreshCooldown = ($forceRefresh && $cacheAge < REFRESH_COOLDOWN_SECONDS);
 
-                if ($siteName === '클리앙') {
-                    $allPostsBySite[$siteName][$boardName]['posts'] = parseClien($xpath);
-                } elseif ($siteName === '보배드림') {
-                    $allPostsBySite[$siteName][$boardName]['posts'] = parseBobaedream($xpath);
+    if ($withinNormalTtl || $withinRefreshCooldown) {
+        $allPostsBySite = $cachedPayload['data'];
+        $fetchedAt = (int)$cachedPayload['fetched_at'];
+        $isFromCache = true;
+    }
+}
+
+// 3. 캐시가 없거나 만료된 경우 각 커뮤니티 사이트별로 수집
+if (!$isFromCache) {
+    foreach ($communities as $siteName => $boards) {
+        $allPostsBySite[$siteName] = [];
+
+        // 이전 403/429 차단으로 쿨다운 중인 사이트는 추가 요청을 보내지 않음
+        $blockInfo = getSiteBlockInfo($siteName);
+        if ($blockInfo !== null) {
+            $remainMin = max(1, (int)ceil(($blockInfo['until'] - time()) / 60));
+            $reason = $blockInfo['reason'] ?? 'HTTP 403/429';
+            foreach ($boards as $boardInfo) {
+                $allPostsBySite[$siteName][$boardInfo['name']] = [
+                    'url' => $boardInfo['url'],
+                    'posts' => [],
+                    'status' => "접근 제한({$reason}) 감지 — 추가 차단을 막기 위해 약 {$remainMin}분간 요청 일시 중단됨",
+                ];
+            }
+            continue;
+        }
+
+        $siteBlockedReason = null;
+
+        // 각 게시판 URL에 접속하여 파싱
+        foreach ($boards as $boardInfo) {
+            $boardName = $boardInfo['name'];
+            $boardUrl = $boardInfo['url'];
+
+            $allPostsBySite[$siteName][$boardName] = [
+                'url' => $boardUrl,
+                'posts' => [],
+                'status' => null,
+            ];
+
+            // 같은 사이트 앞선 게시판에서 차단 감지 시 남은 게시판 요청 중단
+            if ($siteBlockedReason !== null) {
+                $cooldownMin = (int)ceil(BLOCK_COOLDOWN_SECONDS / 60);
+                $allPostsBySite[$siteName][$boardName]['status'] =
+                    "접근 제한({$siteBlockedReason}) 감지 — 추가 차단을 막기 위해 {$cooldownMin}분간 요청 일시 중단됨";
+                continue;
+            }
+
+            if ($siteName === '뽐뿌') {
+                $result = getPostsForPpomppu($boardUrl);
+                $allPostsBySite[$siteName][$boardName]['posts'] = $result['posts'];
+                if ($result['blocked']) {
+                    $siteBlockedReason = $result['status'] ?? 'HTTP 403/429';
+                    setSiteBlockInfo($siteName, $siteBlockedReason);
+                    $cooldownMin = (int)ceil(BLOCK_COOLDOWN_SECONDS / 60);
+                    $allPostsBySite[$siteName][$boardName]['status'] =
+                        "접근 제한({$siteBlockedReason}) 감지 — 추가 차단을 막기 위해 {$cooldownMin}분간 요청 일시 중단됨";
+                } elseif (empty($result['posts']) && !empty($result['status'])) {
+                    $allPostsBySite[$siteName][$boardName]['status'] = "수집 실패 ({$result['status']})";
+                }
+            } else {
+                $res = fetchHtml($boardUrl, false, false);
+                if ($res['blocked']) {
+                    $siteBlockedReason = $res['error'] ?? 'HTTP 403/429';
+                    setSiteBlockInfo($siteName, $siteBlockedReason);
+                    $cooldownMin = (int)ceil(BLOCK_COOLDOWN_SECONDS / 60);
+                    $allPostsBySite[$siteName][$boardName]['status'] =
+                        "접근 제한({$siteBlockedReason}) 감지 — 추가 차단을 막기 위해 {$cooldownMin}분간 요청 일시 중단됨";
+                } elseif ($res['body'] !== null) {
+                    $dom = new DOMDocument();
+                    @$dom->loadHTML('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">' . $res['body']);
+                    $xpath = new DOMXPath($dom);
+
+                    if ($siteName === '클리앙') {
+                        $allPostsBySite[$siteName][$boardName]['posts'] = parseClien($xpath);
+                    } elseif ($siteName === '보배드림') {
+                        $allPostsBySite[$siteName][$boardName]['posts'] = parseBobaedream($xpath);
+                    }
+                } elseif (!empty($res['error'])) {
+                    $allPostsBySite[$siteName][$boardName]['status'] = "수집 실패 ({$res['error']})";
                 }
             }
         }
     }
+
+    $fetchedAt = time();
+    writeJsonCache('boards_cache', [
+        'boards_mtime' => $boardsMtime,
+        'fetched_at' => $fetchedAt,
+        'data' => $allPostsBySite,
+    ]);
 }
 
 // 4. 최종 결과를 HTML 페이지로 출력
-$currentTime = date('Y-m-d H:i:s');
+$currentTime = date('Y-m-d H:i:s', $fetchedAt);
 ?>
 <!DOCTYPE html>
 <html lang="ko" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
     <title>AllBoard - 커뮤니티 실시간 인기글 모음</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1142,12 +1345,12 @@ $currentTime = date('Y-m-d H:i:s');
             </a>
 
             <div class="header-tools">
-                <div class="update-time" title="데이터 갱신 시각">
+                <div class="update-time" title="데이터 갱신 시각 (5분 캐시 적용)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                    <span><?php echo $currentTime; ?></span>
+                    <span><?php echo $currentTime; ?><?php echo $isFromCache ? ' (캐시)' : ''; ?></span>
                 </div>
 
-                <button id="btn-refresh" class="btn-tool" onclick="location.reload();" title="새로고침">
+                <button id="btn-refresh" class="btn-tool" onclick="refreshBoards();" title="새로고침 (최소 60초 간격)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                     <span>새로고침</span>
                 </button>
@@ -1188,7 +1391,7 @@ $currentTime = date('Y-m-d H:i:s');
                                 <span class="site-dot"></span>
                                 <h2 class="site-title"><?php echo htmlspecialchars($siteName); ?></h2>
                             </div>
-                            <a href="<?php echo htmlspecialchars($siteMeta['url']); ?>" target="_blank" rel="noopener noreferrer" class="site-link-btn" title="커뮤니티 바로가기">
+                            <a href="<?php echo htmlspecialchars($siteMeta['url']); ?>" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" class="site-link-btn" title="커뮤니티 바로가기">
                                 <span>방문</span>
                                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
                             </a>
@@ -1215,17 +1418,18 @@ $currentTime = date('Y-m-d H:i:s');
                             <?php 
                                 $boardUrl = is_array($boardData) && isset($boardData['url']) ? $boardData['url'] : '';
                                 $posts = is_array($boardData) && isset($boardData['posts']) ? $boardData['posts'] : (is_array($boardData) ? $boardData : []);
+                                $boardStatus = is_array($boardData) && !empty($boardData['status']) ? $boardData['status'] : '';
                             ?>
                             <div class="board-panel <?php echo $bIdx === 0 ? 'active' : ''; ?>" id="board-<?php echo $siteIndex; ?>-<?php echo $bIdx; ?>">
                                 <div class="board-panel-title">
                                     <?php echo htmlspecialchars($boardName); ?>
                                     <?php if (!empty($boardUrl)): ?>
-                                        <a href="<?php echo htmlspecialchars($boardUrl); ?>" target="_blank" rel="noopener noreferrer" style="color: inherit; font-size: 0.75rem; margin-left: 4px;">↗</a>
+                                        <a href="<?php echo htmlspecialchars($boardUrl); ?>" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" style="color: inherit; font-size: 0.75rem; margin-left: 4px;">↗</a>
                                     <?php endif; ?>
                                 </div>
 
                                 <?php if (empty($posts)): ?>
-                                    <div class="empty-posts">게시물을 불러올 수 없거나 목록이 비어 있습니다.</div>
+                                    <div class="empty-posts"><?php echo htmlspecialchars($boardStatus ?: '게시물을 불러올 수 없거나 목록이 비어 있습니다.'); ?></div>
                                 <?php else: ?>
                                     <table class="posts-table">
                                         <tbody>
@@ -1256,6 +1460,7 @@ $currentTime = date('Y-m-d H:i:s');
                                                             <a href="<?php echo htmlspecialchars($post['url']); ?>" 
                                                                target="_blank" 
                                                                rel="noopener noreferrer" 
+                                                               referrerpolicy="no-referrer" 
                                                                class="post-link" 
                                                                title="<?php echo htmlspecialchars($post['title']); ?>"
                                                                onclick="markAsVisited('<?php echo $postHash; ?>');">
@@ -1411,8 +1616,16 @@ $currentTime = date('Y-m-d H:i:s');
             });
         }
 
+        // 6. 수동 새로고침 (서버 캐시 갱신 요청, 60초 쿨다운 적용)
+        function refreshBoards() {
+            window.location.href = 'index.php?refresh=1';
+        }
+
         // 초기화 실행
         document.addEventListener('DOMContentLoaded', () => {
+            if (window.location.search.includes('refresh=1') && window.history && window.history.replaceState) {
+                window.history.replaceState(null, '', window.location.pathname);
+            }
             initTheme();
             initViewMode();
             restoreTabs();
